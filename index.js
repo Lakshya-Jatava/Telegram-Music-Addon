@@ -65,6 +65,8 @@ try {
 }
 const PORT = process.env.PORT || 3000;
 const CLEANUP_DUPLICATES_ON_STARTUP = process.env.CLEANUP_DUPLICATES_ON_STARTUP === 'true';
+// Set DISABLE_DEDUPLICATION=true to never flag or delete "duplicates" (keeps every upload).
+const DISABLE_DEDUPLICATION = process.env.DISABLE_DEDUPLICATION === 'true';
 function getUrlSecret() {
   return cleanEnv(process.env.URL_SECRET || process.env.ACCESS_TOKEN);
 }
@@ -829,6 +831,7 @@ async function parseTrackMessage(msg, cacheMedia = true) {
     quality: qualityText,
     isrc,
     hasArtwork,
+    fileName,
     sizeBytes,
     mimeType: isAtmos ? 'audio/mp4' : (doc.mimeType || 'audio/mpeg'),
     isAtmos: isAtmos || undefined,
@@ -1348,7 +1351,7 @@ async function processTrackUpload(newTrack) {
     return newTrack;
   }
 
-  const existingDup = trackIndex.find((t) => !t.keep && isDuplicate(t, newTrack));
+  const existingDup = DISABLE_DEDUPLICATION ? null : trackIndex.find((t) => !t.keep && isDuplicate(t, newTrack));
   if (!existingDup) {
     trackIndex.unshift(newTrack);
     saveCache();
@@ -1449,6 +1452,9 @@ async function processTrackUpload(newTrack) {
 }
 
 async function deduplicateEntireLibrary() {
+  if (DISABLE_DEDUPLICATION) {
+    return { checked: trackIndex.length, duplicatesRemoved: 0, removed: [] };
+  }
   const removed = [];
   const sorted = [...trackIndex].sort((a, b) => {
     const scoreDiff = getQualityScore(b) - getQualityScore(a);
@@ -1510,6 +1516,8 @@ async function buildTrackIndex() {
   if (isIndexing) return;
   isIndexing = true;
   fastStartCache.clear();
+  sidecarImages.clear();
+  sidecarImageMedia.clear();
   try {
     const newIndex = [];
     const seenIds = new Set();
@@ -1521,6 +1529,9 @@ async function buildTrackIndex() {
       seenIds.add(msgIdStr);
 
       const doc = msg.media?.document;
+      if (doc && registerSidecarImage(msg)) {
+        continue;
+      }
       if (!doc || !isAudioDocument(doc)) {
         continue;
       }
@@ -1529,6 +1540,7 @@ async function buildTrackIndex() {
 
       const existing = trackIndex.find((t) => t.id === msgIdStr);
       if (existing) {
+        if (!existing.fileName) existing.fileName = getFileNameFromMessage(msg);
         if (!existing.sizeBytes && doc.size) {
           existing.sizeBytes = Number(doc.size);
         }
@@ -2091,8 +2103,8 @@ function formatTrackForClient(t, base) {
     sampleRate: t.sampleRate || (isHiRes ? 96000 : 44100),
     audioModes: isAtmos ? ['DOLBY_ATMOS'] : ['STEREO'],
     atmos: isAtmos ? true : undefined,
-    artworkURL: t.hasArtwork ? `${base}/artwork/${t.id}` : undefined,
-    albumArtworkURL: t.hasArtwork ? `${base}/artwork/${t.id}` : undefined,
+    artworkURL: (t.hasArtwork || getSidecarForTrack(t)) ? `${base}/artwork/${t.id}` : undefined,
+    albumArtworkURL: (t.hasArtwork || getSidecarForTrack(t)) ? `${base}/artwork/${t.id}` : undefined,
     stream: `${base}/stream/${t.id}`,
     streamURL: `${base}/audio/${t.id}`,
     streamUrl: `${base}/audio/${t.id}`,
@@ -2318,6 +2330,74 @@ app.get('/stream/:id', (req, res) => {
 // Artwork endpoint: serves album cover directly to BitChord.
 // Order of preference: (1) full-size cover embedded in the audio file's tags,
 // (2) largest Telegram thumbnail, (3) tiny blurry "stripped" preview (last resort).
+// ── Sidecar cover images ────────────────────────────────────────────────────
+// If an image file (jpg/jpeg/png/webp) with the SAME base name as an audio file is in the
+// channel (e.g. "DFCL-2080.flac" + "DFCL-2080.jpg"), it is used as that track's cover
+// whenever the audio file has no cover of its own.
+const SIDECAR_IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'webp'];
+const sidecarImages = new Map(); // lower-case base name -> { id, mime }
+const sidecarImageMedia = new Map(); // message id -> media (needed to download)
+const sidecarImageBufferCache = new SimpleLRU(100);
+
+function sidecarKey(fileName) {
+  return String(fileName || '').replace(/\.[^.\/]+$/, '').trim().toLowerCase();
+}
+
+function registerSidecarImage(msg) {
+  try {
+    const doc = msg && msg.media && msg.media.document;
+    if (!doc) return false;
+    const name = getFileNameFromMessage(msg);
+    const ext = extFromName(name);
+    const mime = String(doc.mimeType || '').toLowerCase();
+    const isImage = SIDECAR_IMAGE_EXTENSIONS.includes(ext) || /^image\/(jpeg|png|webp)$/.test(mime);
+    if (!isImage || /^file_\d+$/.test(name)) return false;
+    const key = sidecarKey(name);
+    if (!key) return false;
+    sidecarImages.set(key, { id: String(msg.id), mime: mime || (ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg') });
+    sidecarImageMedia.set(String(msg.id), msg.media);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function getSidecarForTrack(track) {
+  if (!track || !track.fileName) return null;
+  return sidecarImages.get(sidecarKey(track.fileName)) || null;
+}
+
+async function getSidecarImageBuffer(entry) {
+  if (!entry) return null;
+  const cached = sidecarImageBufferCache.get(entry.id);
+  if (cached) return cached;
+  let media = sidecarImageMedia.get(entry.id);
+  let buf = null;
+  try {
+    if (media) buf = await client.downloadMedia(media);
+  } catch (_) {
+    buf = null;
+  }
+  if ((!buf || !buf.length) && channelEntity) {
+    // File reference may have expired: refetch the message and try once more
+    try {
+      const msgs = await client.getMessages(channelEntity, { ids: [parseInt(entry.id, 10)] });
+      const fresh = msgs && msgs[0];
+      if (fresh && fresh.media) {
+        sidecarImageMedia.set(entry.id, fresh.media);
+        buf = await client.downloadMedia(fresh.media);
+      }
+    } catch (_) {
+      buf = null;
+    }
+  }
+  if (buf && buf.length) {
+    sidecarImageBufferCache.set(entry.id, buf);
+    return buf;
+  }
+  return null;
+}
+
 const embeddedArtCache = new SimpleLRU(300);
 const EMBEDDED_ART_SCAN_BYTES = 3 * 1024 * 1024; // covers sit in the file header (FLAC/MP3 tags)
 
@@ -2367,6 +2447,13 @@ app.get('/artwork/:id', async (req, res) => {
     // 1) Full-size cover embedded in the file's own tags
     const embedded = await getEmbeddedArtwork(req.params.id, media, Number(doc.size) || 0);
     if (embedded) return sendImage(embedded.data, embedded.format);
+
+    // 1b) Picture file with the same name as the audio file (e.g. song.flac + song.jpg)
+    const sidecarEntry = getSidecarForTrack(track);
+    if (sidecarEntry) {
+      const sidecarBuf = await getSidecarImageBuffer(sidecarEntry);
+      if (sidecarBuf) return sendImage(sidecarBuf, sidecarEntry.mime);
+    }
 
     const thumbs = doc.thumbs || [];
     if (!thumbs.length) return res.status(404).send('No artwork thumbnail');
@@ -3332,6 +3419,9 @@ async function startTelegramService() {
 
         // Handle incoming audio uploads
         const doc = message.media?.document;
+        if (doc && isMusicChannel && registerSidecarImage(message)) {
+          return;
+        }
         if (doc && isAudioDocument(doc)) {
           if (teledrive) {
             const handled = await teledrive.handleTeleDriveUpload(message, client, channelEntity, {
