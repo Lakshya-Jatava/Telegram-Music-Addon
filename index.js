@@ -208,8 +208,84 @@ function updateMediaCacheCapacity() {
     mediaCache.maxSize = dynamicCap;
   }
 }
-const fastStartCache = new SimpleLRU(6);
+const fastStartCache = new SimpleLRU(parseInt(process.env.FAST_START_CACHE_TRACKS, 10) || 10);
 const FAST_START_BYTES = 6 * 1024 * 1024; // Exactly 12 blocks of 512KB (6.0 MB)
+
+// ── Disk-backed fast-start cache ────────────────────────────────────────────
+// RAM is tiny on free hosts, so the first 6 MB of each track is also kept on disk.
+// (Survives sleeps within a deploy; rebuilt automatically after a redeploy.)
+const PREAMBLE_DISK_DIR = process.env.PREAMBLE_CACHE_DIR || path.join(require('os').tmpdir(), 'tgmusic-preambles');
+const PREAMBLE_DISK_MAX_BYTES = (parseInt(process.env.PREAMBLE_CACHE_MB, 10) || 1024) * 1024 * 1024;
+try { fs.mkdirSync(PREAMBLE_DISK_DIR, { recursive: true }); } catch (_) {}
+
+function preambleDiskPath(trackId) {
+  return path.join(PREAMBLE_DISK_DIR, `${String(trackId).replace(/[^\w-]/g, '_')}.bin`);
+}
+
+function savePreambleToDisk(trackId, buf) {
+  try {
+    if (!buf || !buf.length) return;
+    const file = preambleDiskPath(trackId);
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, buf);
+    fs.renameSync(tmp, file);
+    evictPreambleDiskIfNeeded();
+  } catch (_) {}
+}
+
+function loadPreambleFromDisk(trackId, expectedMinBytes) {
+  try {
+    const file = preambleDiskPath(trackId);
+    if (!fs.existsSync(file)) return null;
+    const buf = fs.readFileSync(file);
+    if (!buf.length) return null;
+    if (expectedMinBytes && buf.length < expectedMinBytes) return null;
+    return buf;
+  } catch (_) {
+    return null;
+  }
+}
+
+function hasPreambleOnDisk(trackId) {
+  try { return fs.existsSync(preambleDiskPath(trackId)); } catch (_) { return false; }
+}
+
+let lastDiskEvictCheck = 0;
+function evictPreambleDiskIfNeeded() {
+  const now = Date.now();
+  if (now - lastDiskEvictCheck < 30000) return;
+  lastDiskEvictCheck = now;
+  try {
+    const files = fs.readdirSync(PREAMBLE_DISK_DIR)
+      .filter((f) => f.endsWith('.bin'))
+      .map((f) => {
+        const st = fs.statSync(path.join(PREAMBLE_DISK_DIR, f));
+        return { f, size: st.size, t: st.mtimeMs };
+      });
+    let total = files.reduce((a, x) => a + x.size, 0);
+    if (total <= PREAMBLE_DISK_MAX_BYTES) return;
+    files.sort((a, b) => a.t - b.t);
+    for (const x of files) {
+      if (total <= PREAMBLE_DISK_MAX_BYTES * 0.9) break;
+      try { fs.unlinkSync(path.join(PREAMBLE_DISK_DIR, x.f)); total -= x.size; } catch (_) {}
+    }
+  } catch (_) {}
+}
+
+// Returns the RAM preamble, falling back to disk (and promoting it back into RAM).
+function getPreamble(trackId) {
+  const key = String(trackId);
+  let buf = fastStartCache.get(key);
+  if (buf) return buf;
+  buf = loadPreambleFromDisk(key);
+  if (buf) {
+    fastStartCache.set(key, buf);
+    if (!tagSliceCache.has(key)) tagSliceCache.set(key, buf.slice(0, Math.min(buf.length, 256 * 1024)));
+  }
+  return buf || undefined;
+}
+
+let activeAudioStreams = 0; // used to keep background prewarming from stealing bandwidth
 
 // LRU cache for audio headers and tag slices (128KB - 256KB, up to 150 tracks)
 const tagSliceCache = new SimpleLRU(150);
@@ -517,7 +593,7 @@ const inFlightPrewarmIters = new Map();
 
 async function prewarmTrackPreamble(trackId, media, title) {
   const idStr = String(trackId);
-  const existing = fastStartCache.get(idStr);
+  const existing = getPreamble(idStr);
   if (existing && existing.length >= FAST_START_BYTES) return;
   if (inFlightPrewarms.has(idStr)) return;
   inFlightPrewarms.add(idStr);
@@ -556,6 +632,7 @@ async function prewarmTrackPreamble(trackId, media, title) {
           fastStartCache.set(idStr, preamble);
           tagSliceCache.set(idStr, preamble.slice(0, Math.min(preamble.length, 256 * 1024)));
           if (bytesCollected >= FAST_START_BYTES || !iter.left) {
+            savePreambleToDisk(idStr, preamble);
             const sizeFormatted = preamble.length >= 1024 * 1024
               ? `${(preamble.length / (1024 * 1024)).toFixed(1)} MB`
               : `${Math.round(preamble.length / 1024)} KB`;
@@ -2100,8 +2177,8 @@ app.get('/search', async (req, res) => {
       // Pre-warm top match on confident search hits (score >= 200: exact core title or title+artist match)
       if (scoredCandidates.length > 0 && scoredCandidates[0].score >= 200) {
         const top = scoredCandidates[0].track;
-        const cached = fastStartCache.get(top.id);
-        if (!cached || cached.length < FAST_START_BYTES) {
+        const cached = getPreamble(top.id);
+        if ((!cached || cached.length < FAST_START_BYTES) && activeAudioStreams === 0) {
           setImmediate(() => {
             prewarmTrackPreamble(top.id, null, top.title).catch(() => {});
           });
@@ -2238,7 +2315,39 @@ app.get('/stream/:id', (req, res) => {
   });
 });
 
-// Artwork thumbnail endpoint: serves album cover directly to BitChord
+// Artwork endpoint: serves album cover directly to BitChord.
+// Order of preference: (1) full-size cover embedded in the audio file's tags,
+// (2) largest Telegram thumbnail, (3) tiny blurry "stripped" preview (last resort).
+const embeddedArtCache = new SimpleLRU(300);
+const EMBEDDED_ART_SCAN_BYTES = 3 * 1024 * 1024; // covers sit in the file header (FLAC/MP3 tags)
+
+async function getEmbeddedArtwork(trackId, media, sizeBytes) {
+  const key = String(trackId);
+  if (embeddedArtCache.has(key)) return embeddedArtCache.get(key); // may be null (cached miss)
+  let result = null;
+  try {
+    const scan = Math.min(EMBEDDED_ART_SCAN_BYTES, sizeBytes || EMBEDDED_ART_SCAN_BYTES);
+    let buf = fastStartCache.get(key);
+    if (!buf || buf.length < Math.min(scan, 1024 * 1024)) {
+      buf = await getMediaChunk(media, 0, scan);
+    }
+    if (buf && buf.length > 0) {
+      const parsed = await mm.parseBuffer(buf, undefined, { duration: false, skipPostHeaders: true });
+      const pics = (parsed.common && parsed.common.picture) || [];
+      if (pics.length) {
+        const front = pics.find((p) => /front/i.test(p.type || '')) || pics[0];
+        if (front && front.data && front.data.length > 0) {
+          result = { data: Buffer.from(front.data), format: front.format || 'image/jpeg' };
+        }
+      }
+    }
+  } catch (_) {
+    result = null;
+  }
+  embeddedArtCache.set(key, result);
+  return result;
+}
+
 app.get('/artwork/:id', async (req, res) => {
   try {
     const track = findTrack(req.params.id);
@@ -2248,41 +2357,53 @@ app.get('/artwork/:id', async (req, res) => {
     if (!media || !media.document) return res.status(404).send('Media not found');
 
     const doc = media.document;
+    const sendImage = (buf, type) => {
+      res.setHeader('Content-Type', type || 'image/jpeg');
+      res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+      res.setHeader('ETag', `"${track.id}-art"`);
+      return res.send(buf);
+    };
+
+    // 1) Full-size cover embedded in the file's own tags
+    const embedded = await getEmbeddedArtwork(req.params.id, media, Number(doc.size) || 0);
+    if (embedded) return sendImage(embedded.data, embedded.format);
+
     const thumbs = doc.thumbs || [];
     if (!thumbs.length) return res.status(404).send('No artwork thumbnail');
 
+    // 2) Largest real Telegram thumbnail (skip the tiny stripped preview)
+    const sizedThumbs = thumbs.filter((t) => t instanceof Api.PhotoSize || t instanceof Api.PhotoCachedSize);
+    if (sizedThumbs.length) {
+      let bestIdx = 0;
+      let bestArea = -1;
+      thumbs.forEach((t, i) => {
+        if (t instanceof Api.PhotoSize || t instanceof Api.PhotoCachedSize) {
+          const area = (t.w || 0) * (t.h || 0);
+          if (area > bestArea) { bestArea = area; bestIdx = i; }
+        }
+      });
+      try {
+        let buf = null;
+        try {
+          buf = await client.downloadMedia(media, { thumb: bestIdx });
+        } catch (thumbErr) {
+          if (isFileReferenceError(thumbErr)) {
+            const freshMedia = await getMediaForTrack(req.params.id, true);
+            if (freshMedia) buf = await client.downloadMedia(freshMedia, { thumb: bestIdx });
+          } else {
+            throw thumbErr;
+          }
+        }
+        if (buf && buf.length > 0) return sendImage(buf, 'image/jpeg');
+      } catch (_) { /* fall through to stripped preview */ }
+    }
+
+    // 3) Last resort: the tiny stripped preview (blurry)
     const stripped = thumbs.find((t) => t instanceof Api.PhotoStrippedSize);
     if (stripped) {
-      const jpg = utils.strippedPhotoToJpg(stripped.bytes);
-      res.setHeader('Content-Type', 'image/jpeg');
-      res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
-      res.setHeader('ETag', `"${track.id}-art"`);
-      return res.send(jpg);
+      return sendImage(utils.strippedPhotoToJpg(stripped.bytes), 'image/jpeg');
     }
-
-    let targetMedia = media;
-    let thumbBuf = null;
-    try {
-      thumbBuf = await client.downloadMedia(targetMedia, { thumb: 0 });
-    } catch (thumbErr) {
-      if (isFileReferenceError(thumbErr)) {
-        const freshMedia = await getMediaForTrack(req.params.id, true);
-        if (freshMedia) {
-          thumbBuf = await client.downloadMedia(freshMedia, { thumb: 0 });
-        }
-      } else {
-        throw thumbErr;
-      }
-    }
-
-    if (!thumbBuf || thumbBuf.length === 0) {
-      return res.status(404).send('No artwork thumbnail');
-    }
-
-    res.setHeader('Content-Type', 'image/jpeg');
-    res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
-    res.setHeader('ETag', `"${track.id}-art"`);
-    res.send(thumbBuf);
+    return res.status(404).send('No artwork thumbnail');
   } catch (err) {
     console.error('Artwork fetch error:', err.message);
     res.status(404).send('Artwork not available');
@@ -2293,6 +2414,11 @@ async function streamAudioTrack(trackId, req, res) {
   const reqStart = Date.now();
   let isConnectionClosed = false;
   let iterator = null;
+  let countedAsActive = false;
+  const markActive = () => { if (!countedAsActive) { countedAsActive = true; activeAudioStreams++; } };
+  const markInactive = () => { if (countedAsActive) { countedAsActive = false; activeAudioStreams = Math.max(0, activeAudioStreams - 1); } };
+  res.on('close', markInactive);
+  res.on('finish', markInactive);
 
   req.on('close', () => {
     isConnectionClosed = true;
@@ -2484,7 +2610,7 @@ async function streamAudioTrack(trackId, req, res) {
       req.once('close', onClose);
     });
 
-    const cachedPreamble = fastStartCache.get(trackId);
+    const cachedPreamble = getPreamble(trackId);
     const useFastStart = Boolean(cachedPreamble && start < cachedPreamble.length);
 
     if (useFastStart) {
@@ -2509,6 +2635,9 @@ async function streamAudioTrack(trackId, req, res) {
     }
 
     // Stream remaining bytes live from Telegram MTProto
+    if (bytesNeeded > 256 * 1024) markActive();
+    let streamRetries = 0;
+    const MAX_STREAM_RETRIES = 6;
     let currentMedia = media;
     let hasRefreshedRef = false;
     let existingCacheBuf = fastStartCache.get(trackId);
@@ -2552,6 +2681,7 @@ async function streamAudioTrack(trackId, req, res) {
             if (cacheBytesCollected >= FAST_START_BYTES || cacheBytesCollected >= totalSize) {
               const fullPreamble = Buffer.concat(preambleChunks);
               fastStartCache.set(trackId, fullPreamble);
+              savePreambleToDisk(trackId, fullPreamble);
               tagSliceCache.set(trackId, fullPreamble.slice(0, Math.min(fullPreamble.length, 256 * 1024)));
               const sizeFormatted = fullPreamble.length >= 1024 * 1024
                 ? `${(fullPreamble.length / (1024 * 1024)).toFixed(1)} MB`
@@ -2602,7 +2732,15 @@ async function streamAudioTrack(trackId, req, res) {
             break;
           }
         }
-        break;
+        if (bytesSent >= bytesNeeded || isConnectionClosed || res.writableEnded || res.destroyed) {
+          break;
+        }
+        // Telegram ended the download early: resume from the exact byte we stopped at
+        streamRetries++;
+        if (streamRetries > MAX_STREAM_RETRIES) break;
+        console.warn(`[Stream] Short read for "${track.title}" at ${start + bytesSent}/${totalSize}. Resuming (${streamRetries}/${MAX_STREAM_RETRIES})...`);
+        await new Promise((r) => setTimeout(r, 250 * streamRetries));
+        continue;
       } catch (iterErr) {
         if (!hasRefreshedRef && isFileReferenceError(iterErr)) {
           hasRefreshedRef = true;
@@ -2613,6 +2751,18 @@ async function streamAudioTrack(trackId, req, res) {
             console.log(`[FileRef] Refreshed file reference for "${track.title}" (ID: ${trackId}). Resuming stream from byte ${start + bytesSent}...`);
             continue;
           }
+        }
+        // Transient Telegram/network hiccup (timeouts, resets, flood waits): resume instead of cutting the song off
+        const errText = String(iterErr && (iterErr.errorMessage || iterErr.message) || iterErr);
+        const permanent = /FILE_ID_INVALID|CHANNEL_PRIVATE|CHANNEL_INVALID|MESSAGE_ID_INVALID|AUTH_KEY_UNREGISTERED|USER_DEACTIVATED/i.test(errText);
+        if (!permanent && !isConnectionClosed && !res.destroyed && !res.writableEnded && streamRetries < MAX_STREAM_RETRIES) {
+          streamRetries++;
+          let waitMs = 400 * streamRetries;
+          const flood = errText.match(/FLOOD_WAIT_?(\d+)|wait of (\d+) seconds/i);
+          if (flood) waitMs = Math.min(10, parseInt(flood[1] || flood[2], 10) || 2) * 1000;
+          console.warn(`[Stream] "${track.title}" hit "${errText}" at byte ${start + bytesSent}. Resuming in ${waitMs}ms (${streamRetries}/${MAX_STREAM_RETRIES})...`);
+          await new Promise((r) => setTimeout(r, waitMs));
+          continue;
         }
         throw iterErr;
       }
@@ -3255,11 +3405,42 @@ async function startTelegramService() {
       isStartupComplete = true;
       console.log('');
       hasInsertedStartupGap = true;
+      startBackgroundPrewarm();
     } catch (err) {
       console.error('Initial indexing error:', err.message);
     }
   } catch (err) {
     console.error('[Telegram Init Error]:', err.message);
+  }
+}
+
+
+// Gently pre-warm the first 6 MB of every track into the disk cache after startup,
+// so the first play of any song starts quickly. Pauses while music is streaming.
+let backgroundPrewarmRunning = false;
+async function startBackgroundPrewarm() {
+  if (backgroundPrewarmRunning) return;
+  if (process.env.PREWARM_ALL === 'false') return;
+  backgroundPrewarmRunning = true;
+  const maxTracks = parseInt(process.env.PREWARM_MAX_TRACKS, 10) || 150;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  try {
+    await sleep(15000); // let the server settle first
+    const queue = trackIndex.slice(0, maxTracks).map((t) => String(t.id));
+    let warmed = 0;
+    for (const id of queue) {
+      if (hasPreambleOnDisk(id)) continue;
+      while (activeAudioStreams > 0) await sleep(5000);
+      if (!findTrack(id)) continue;
+      await prewarmTrackPreamble(id, null, (findTrack(id) || {}).title).catch(() => {});
+      warmed++;
+      await sleep(1500);
+    }
+    if (warmed > 0) logCli('BUFFER', `Background pre-warm finished: ${BOLD}${warmed}${RESET} track(s) cached to disk`);
+  } catch (err) {
+    console.warn('[Prewarm] Background pre-warm stopped:', err.message);
+  } finally {
+    backgroundPrewarmRunning = false;
   }
 }
 
