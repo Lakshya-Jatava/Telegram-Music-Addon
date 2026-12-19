@@ -118,6 +118,17 @@ function readEnvMap() {
       }
     }
   }
+  // Hosting platforms (Render, Fly, Railway...) provide settings as real
+  // environment variables and wipe the .env file on every deploy. Use those
+  // as a fallback so the app still counts as configured.
+  const keys = [
+    'TELEGRAM_API_ID', 'TELEGRAM_API_HASH', 'TELEGRAM_SESSION_STRING', 'TELEGRAM_CHANNEL',
+    'TELEGRAM_PHONE', 'TELEGRAM_BOT_TOKEN', 'TELEDRIVE_CHANNEL', 'ENABLE_BOT_SYNC',
+    'URL_SECRET', 'ACCESS_TOKEN', 'PUBLIC_URL', 'ENABLE_CLOUDFLARE_TUNNEL', 'PORT',
+  ];
+  for (const k of keys) {
+    if (!map[k] && process.env[k]) map[k] = String(process.env[k]).trim();
+  }
   return map;
 }
 
