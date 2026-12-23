@@ -4,6 +4,7 @@ const express = require('express');
 const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const zlib = require('zlib');
 const pkg = require('./package.json');
 const bigInt = require('big-integer');
@@ -67,6 +68,13 @@ const PORT = process.env.PORT || 3000;
 const CLEANUP_DUPLICATES_ON_STARTUP = process.env.CLEANUP_DUPLICATES_ON_STARTUP === 'true';
 // Set DISABLE_DEDUPLICATION=true to never flag or delete "duplicates" (keeps every upload).
 const DISABLE_DEDUPLICATION = process.env.DISABLE_DEDUPLICATION === 'true';
+// Future-ready (off by default): album / artist / playlist browsing for BitChord versions that support it.
+const ENABLE_COLLECTIONS = process.env.ENABLE_COLLECTIONS === 'true';
+const COLLECTION_TYPES = process.env.COLLECTION_TYPES === 'true';
+// Show "[221102] [24bit_96kHz]"-style edition tags after the album name in BitChord (set EDITION_TAGS=false to turn off)
+const EDITION_TAGS = process.env.EDITION_TAGS !== 'false';
+// Bump when the fields stored per track change, so old cached tracks get re-read once
+const TRACK_META_VERSION = 4;
 function getUrlSecret() {
   return cleanEnv(process.env.URL_SECRET || process.env.ACCESS_TOKEN);
 }
@@ -667,6 +675,54 @@ async function prewarmTrackPreamble(trackId, media, title) {
   }
 }
 
+// Many store rips have no ARTIST tag, only COMPOSER written as "composer / artist"
+// (e.g. "in the blue shirt / 早見沙織"). The part after the last " / " is the performer.
+function artistFromComposerTag(composers) {
+  const list = Array.isArray(composers) ? composers : (composers ? [composers] : []);
+  for (const raw of list) {
+    const str = String(raw || '').trim();
+    const parts = str.split(/\s+\/\s+/);
+    if (parts.length >= 2) {
+      const last = parts[parts.length - 1].trim();
+      if (last) return last;
+    }
+  }
+  return null;
+}
+
+// "01. Dark seeks light.flac", "12 - Song.flac", "3_Song.mp3" -> 1 / 12 / 3
+function trackNumberFromFileName(fileName) {
+  const m = String(fileName || '').match(/^\s*(\d{1,3})\s*[.\-_)\]\s]/);
+  if (!m) return undefined;
+  const n = parseInt(m[1], 10);
+  return n > 0 && n < 1000 ? n : undefined;
+}
+
+// Optional: kana -> romaji so "guruguru" finds ぐるぐるライブ (kanji can't be converted automatically)
+let wanakanaLib = null;
+try { wanakanaLib = require('wanakana'); } catch (_) { wanakanaLib = null; }
+function toRomajiSafe(str) {
+  if (!wanakanaLib || !str) return '';
+  try {
+    const r = wanakanaLib.toRomaji(String(str));
+    return r && r !== str ? r : '';
+  } catch (_) { return ''; }
+}
+
+// Everything that should be searchable besides title and artist
+function trackExtraText(t) {
+  if (t._extraText !== undefined) return t._extraText;
+  const parts = [
+    t.album || '',
+    ...(t.keywords || []),
+    ...(t.playlists || []),
+    toRomajiSafe(t.title), toRomajiSafe(t.album), toRomajiSafe(t.artist),
+  ];
+  const text = parts.join(' ').toLowerCase();
+  Object.defineProperty(t, '_extraText', { value: text, enumerable: false, writable: true, configurable: true });
+  return text;
+}
+
 async function parseTrackMessage(msg, cacheMedia = true) {
   if (!msg.media || !msg.media.document) return null;
 
@@ -692,13 +748,22 @@ async function parseTrackMessage(msg, cacheMedia = true) {
   let artist = (audioAttr && audioAttr.performer) ? audioAttr.performer.trim() : 'Unknown Artist';
   let duration = (audioAttr && audioAttr.duration) ? Math.round(audioAttr.duration) : undefined;
   let album = undefined;
+  let albumArtist = undefined;
+  let trackNumber = undefined;
+  let discNumber = undefined;
+  let year = undefined;
+  let releaseDate = undefined;
+  let genre = undefined;
+  let trackTotal = undefined;
+  let discTotal = undefined;
   let sampleRate = undefined;
   let bitDepth = undefined;
   let isrc = undefined;
   let bitrate = undefined;
 
   const isMp4Container = ext === 'm4a' || ext === 'mp4';
-  const shouldSniffTags = (isMp4Container || !audioAttr || (!audioAttr.title && !audioAttr.performer)) && sizeBytes > 0;
+  // Always read the file's own tags: Telegram's audio attributes never carry the album, album artist or track number.
+  const shouldSniffTags = sizeBytes > 0;
   let parsedCodec = null;
   let hasEc3Atom = false;
   let hasAlacAtom = false;
@@ -751,8 +816,21 @@ async function parseTrackMessage(msg, cacheMedia = true) {
             artist = parsed.common.artists.join(', ');
           } else if (parsed.common.artist) {
             artist = parsed.common.artist;
+          } else if (!(audioAttr && audioAttr.performer && audioAttr.performer.trim())) {
+            // No ARTIST tag at all: "composer / artist" COMPOSER tag, then the album artist
+            const derived = artistFromComposerTag(parsed.common.composer)
+              || (parsed.common.albumartist ? String(parsed.common.albumartist).trim() : null);
+            if (derived) artist = derived;
           }
           if (parsed.common.album) album = parsed.common.album;
+          if (parsed.common.albumartist) albumArtist = String(parsed.common.albumartist).trim();
+          if (parsed.common.track && parsed.common.track.no) trackNumber = parsed.common.track.no;
+          if (parsed.common.disk && parsed.common.disk.no) discNumber = parsed.common.disk.no;
+          if (parsed.common.year) year = parsed.common.year;
+          if (parsed.common.date) releaseDate = String(parsed.common.date).trim();
+          if (parsed.common.genre && parsed.common.genre.length > 0) genre = String(parsed.common.genre[0]).trim();
+          if (parsed.common.track && parsed.common.track.of) trackTotal = parsed.common.track.of;
+          if (parsed.common.disk && parsed.common.disk.of) discTotal = parsed.common.disk.of;
           if (parsed.common.isrc && parsed.common.isrc.length > 0) isrc = parsed.common.isrc[0].trim().toUpperCase();
         }
         if (parsed.format) {
@@ -816,6 +894,28 @@ async function parseTrackMessage(msg, cacheMedia = true) {
     qualityText = `${formatName.toUpperCase()} (${rawKbps || 320}kbps)`;
   }
 
+  // Caption tags like "#playlist Study Beats" put a track into a playlist
+  const playlistNames = [];
+  const plRe = /#(?:playlist|pl)[ :]+([^\n#]+)/gi;
+  let plMatch;
+  while ((plMatch = plRe.exec(msgText)) !== null) {
+    const name = plMatch[1].trim();
+    if (name && !playlistNames.includes(name)) playlistNames.push(name);
+  }
+
+  // Hidden search keywords from the caption (never shown as titles):
+  //   "#anime Jujutsu Kaisen; 呪術廻戦"   -> series names in several languages
+  //   "#alt Kaikai Kitan; Eve"            -> alternative / romanised / English song names
+  const keywordList = [];
+  const kwRe = /#(?:anime|alt|kw)[ :]+([^\n#]+)/gi;
+  let kwMatch;
+  while ((kwMatch = kwRe.exec(msgText)) !== null) {
+    for (const part of kwMatch[1].split(/\s*;\s*/)) {
+      const word = part.trim();
+      if (word && !keywordList.includes(word)) keywordList.push(word);
+    }
+  }
+
   const keep = msgText.toLowerCase().includes('/keep') || msgText.toLowerCase().includes('/ig') || msgText.toLowerCase().includes('#keep');
 
   return {
@@ -823,6 +923,17 @@ async function parseTrackMessage(msg, cacheMedia = true) {
     title: title || fallbackTitle,
     artist: formatArtistForClient(artist || 'Unknown Artist'),
     album: album || undefined,
+    albumArtist: albumArtist || undefined,
+    trackNumber: trackNumber || trackNumberFromFileName(fileName) || undefined,
+    discNumber: discNumber || undefined,
+    year: year || undefined,
+    releaseDate: releaseDate || undefined,
+    genre: genre || undefined,
+    trackTotal: trackTotal || undefined,
+    discTotal: discTotal || undefined,
+    playlists: playlistNames.length ? playlistNames : undefined,
+    keywords: keywordList.length ? keywordList : undefined,
+    metaV: TRACK_META_VERSION,
     duration: duration || undefined,
     format: formatName,
     sampleRate,
@@ -1522,6 +1633,9 @@ async function buildTrackIndex() {
     const newIndex = [];
     const seenIds = new Set();
     let batchCount = 0;
+    const PARSE_CONCURRENCY = parseInt(process.env.INDEX_CONCURRENCY, 10) || 6;
+    const inflight = new Set();
+    const existingById = new Map(trackIndex.map((t) => [t.id, t]));
 
     for await (const msg of client.iterMessages(channelEntity, { waitTime: 0 })) {
       const msgIdStr = String(msg.id);
@@ -1538,28 +1652,34 @@ async function buildTrackIndex() {
 
       mediaCache.set(msgIdStr, msg.media);
 
-      const existing = trackIndex.find((t) => t.id === msgIdStr);
-      if (existing) {
+      const existing = existingById.get(msgIdStr);
+      if (existing && existing.metaV === TRACK_META_VERSION) {
         if (!existing.fileName) existing.fileName = getFileNameFromMessage(msg);
         if (!existing.sizeBytes && doc.size) {
           existing.sizeBytes = Number(doc.size);
         }
         newIndex.push(existing);
       } else {
-        const parsed = await parseTrackMessage(msg);
-        if (parsed) {
-          newIndex.push(parsed);
-        }
+        // Keep the channel order, but read several file headers at the same time
+        const slot = newIndex.length;
+        newIndex.push(null);
+        if (inflight.size >= PARSE_CONCURRENCY) await Promise.race(inflight);
+        const job = parseTrackMessage(msg)
+          .then((parsed) => { newIndex[slot] = parsed || null; })
+          .catch((err) => { console.warn('[Index] Could not read tags:', err.message); })
+          .finally(() => inflight.delete(job));
+        inflight.add(job);
       }
 
       batchCount++;
       if (batchCount % 25 === 0) {
-        trackIndex = newIndex;
+        trackIndex = newIndex.filter(Boolean);
         saveCache();
       }
     }
 
-    trackIndex = newIndex;
+    await Promise.all(inflight);
+    trackIndex = newIndex.filter(Boolean);
     updateMediaCacheCapacity();
     lastIndexed = Date.now();
     saveCache();
@@ -1695,7 +1815,7 @@ app.get('/manifest.json', (req, res) => {
     canServeLossless: true,
     canServeDolbyAtmos: true,
     resources: ['search', 'stream', 'isrc'],
-    types: ['track'],
+    types: COLLECTION_TYPES ? ['track', 'album', 'artist', 'playlist'] : ['track'],
     contentType: 'music',
     settings: [
       {
@@ -1875,12 +1995,13 @@ function indexTrackKeywords(t) {
   addWords(extractCoreTitle(t.title));
   addWords(t.artist);
   addWords(t.album);
+  addWords(trackExtraText(t));
   if (t.isrc) words.add(String(t.isrc).toLowerCase().trim());
 
   Object.defineProperty(t, '_searchWords', { value: words, enumerable: false, writable: true, configurable: true });
   Object.defineProperty(t, '_searchWordsArray', { value: rawWordsList, enumerable: false, writable: true, configurable: true });
   Object.defineProperty(t, '_searchFullText', {
-    value: `${(t.title || '').toLowerCase()} ${(t.artist || '').toLowerCase()} ${(t.album || '').toLowerCase()}`,
+    value: `${(t.title || '').toLowerCase()} ${(t.artist || '').toLowerCase()} ${trackExtraText(t)}`,
     enumerable: false,
     writable: true,
     configurable: true,
@@ -1954,7 +2075,7 @@ function scoreTrackMatch(track, qContext) {
   const trackTitleCore = extractCoreTitle(track.title);
   const titleTokens = trackTitleCore.split(/\s+/).filter(Boolean);
   const trackArtist = (track.artist || '').toLowerCase();
-  const trackAlbum = (track.album || '').toLowerCase();
+  const trackAlbum = trackExtraText(track);
 
   const queryCoreCompact = queryCore.replace(/\s+/g, '');
   const trackTitleCoreCompact = trackTitleCore.replace(/\s+/g, '');
@@ -2082,6 +2203,51 @@ async function onTrackForwarded(msg) {
   return null;
 }
 
+// Edition tags: the trailing [..] groups of the file name ("01. Song [221102] [24bit_96kHz].flac"),
+// plus an automatic [24bit_96kHz] for hi-res files that do not already carry one.
+// They are shown after the album name so different editions of the same song can be told apart in BitChord.
+function getEditionTags(t) {
+  const tags = [];
+  const baseName = String(t.fileName || '').replace(/\.[^.\/]+$/, '');
+  const tail = baseName.match(/(?:\s*\[[^\]]+\])+\s*$/);
+  if (tail) {
+    for (const x of (tail[0].match(/\[[^\]]+\]/g) || [])) tags.push(x);
+  }
+  const hasQuality = tags.some((x) => /bit|khz/i.test(x));
+  const lossless = ['flac', 'alac', 'wav'].includes(String(t.format || '').toLowerCase());
+  if (!hasQuality && lossless && t.bitDepth && t.sampleRate && (t.bitDepth > 16 || t.sampleRate > 48000)) {
+    tags.push(`[${t.bitDepth}bit_${+(t.sampleRate / 1000).toFixed(1)}kHz]`);
+  }
+  return tags;
+}
+
+// Stable IDs so a future BitChord (or any client) can link tracks to their album / artist.
+function normKey(str) {
+  return String(str || '').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+function stableId(prefix, key) {
+  return `${prefix}-${crypto.createHash('sha1').update(key).digest('hex').slice(0, 12)}`;
+}
+function primaryArtistOf(t) {
+  const raw = String(t.albumArtist || t.artist || '').trim();
+  const first = raw.split(/\s*(?:,|;|&|\bfeat\.?\b|\bft\.?\b|\bx\b)\s*/i)[0].trim();
+  return first || raw;
+}
+function albumIdOf(t) {
+  return t.album ? stableId('alb', `${normKey(t.album)}|${normKey(primaryArtistOf(t))}`) : undefined;
+}
+function artistIdOf(t) {
+  const a = primaryArtistOf(t);
+  return a && a.toLowerCase() !== 'unknown artist' ? stableId('art', normKey(a)) : undefined;
+}
+
+function displayAlbum(t) {
+  const album = t.album || '';
+  if (!EDITION_TAGS) return album;
+  const extra = getEditionTags(t).filter((x) => !album.includes(x));
+  return [album, ...extra].filter(Boolean).join(' ');
+}
+
 function formatTrackForClient(t, base) {
   const isAtmos = Boolean(t.isAtmos);
   const fmt = (t.format || '').toLowerCase();
@@ -2093,7 +2259,17 @@ function formatTrackForClient(t, base) {
     id: String(t.id),
     title: t.title,
     artist: formatArtistForClient(t.artist),
-    album: t.album || '',
+    album: displayAlbum(t),
+    albumArtist: t.albumArtist || undefined,
+    trackNumber: t.trackNumber || undefined,
+    trackTotal: t.trackTotal || undefined,
+    discNumber: t.discNumber || undefined,
+    discTotal: t.discTotal || undefined,
+    year: t.year || undefined,
+    releaseDate: t.releaseDate || undefined,
+    genre: t.genre || undefined,
+    albumId: albumIdOf(t),
+    artistId: artistIdOf(t),
     duration: t.duration ? Math.round(t.duration) : undefined,
     format: isAtmos ? 'eac3-joc' : t.format,
     audioQuality: qualityTier,
@@ -2112,6 +2288,97 @@ function formatTrackForClient(t, base) {
     audioUrl: `${base}/audio/${t.id}`,
     isrc: t.isrc,
   };
+}
+
+
+
+// ── Albums / artists / playlists (future-ready, OFF by default) ─────────────
+// Today's BitChord only reads "tracks" from an addon, so this stays disabled.
+// If a future BitChord adds album / artist / playlist browsing, set ENABLE_COLLECTIONS=true
+// (and COLLECTION_TYPES=true if it asks for the types in the manifest). Everything is built
+// from the tags already stored with each track, so no re-upload is needed.
+function sortAlbumTracks(tracks) {
+  return tracks.sort((a, b) =>
+    (a.discNumber || 1) - (b.discNumber || 1) ||
+    (a.trackNumber || 9999) - (b.trackNumber || 9999) ||
+    String(a.title || '').localeCompare(String(b.title || ''), undefined, { numeric: true })
+  );
+}
+function buildCollections() {
+  const albums = new Map();
+  const artists = new Map();
+  const playlists = new Map();
+  for (const t of trackIndex) {
+    const artistName = primaryArtistOf(t);
+    if (t.album) {
+      const key = `${normKey(t.album)}|${normKey(artistName)}`;
+      if (!albums.has(key)) albums.set(key, { id: albumIdOf(t), title: t.album, artist: artistName, year: t.year, tracks: [] });
+      albums.get(key).tracks.push(t);
+    }
+    if (artistName && artistName.toLowerCase() !== 'unknown artist') {
+      const key = normKey(artistName);
+      if (!artists.has(key)) artists.set(key, { id: artistIdOf(t), name: artistName, tracks: [] });
+      artists.get(key).tracks.push(t);
+    }
+    for (const plName of (t.playlists || [])) {
+      const key = normKey(plName);
+      if (!playlists.has(key)) playlists.set(key, { id: stableId('pl', key), title: plName, tracks: [] });
+      playlists.get(key).tracks.push(t);
+    }
+  }
+  for (const a of albums.values()) sortAlbumTracks(a.tracks);
+  return { albums: [...albums.values()], artists: [...artists.values()], playlists: [...playlists.values()] };
+}
+function collectionArtwork(tracks, base) {
+  const withArt = tracks.find((t) => t.hasArtwork || getSidecarForTrack(t)) || tracks[0];
+  return withArt ? `${base}/artwork/${withArt.id}` : undefined;
+}
+function formatAlbumForClient(a, base) {
+  return { id: a.id, title: a.title, name: a.title, artist: a.artist, albumArtist: a.artist,
+    year: a.year || undefined, trackCount: a.tracks.length, artworkURL: collectionArtwork(a.tracks, base) };
+}
+function formatArtistEntryForClient(a, base) {
+  return { id: a.id, name: a.name, title: a.name, trackCount: a.tracks.length, artworkURL: collectionArtwork(a.tracks, base) };
+}
+function formatPlaylistForClient(p, base) {
+  return { id: p.id, title: p.title, name: p.title, trackCount: p.tracks.length, artworkURL: collectionArtwork(p.tracks, base) };
+}
+function searchCollections(q, base) {
+  const tokens = String(q || '').toLowerCase().split(/\s+/).filter(Boolean);
+  const matches = (text) => tokens.every((tok) => text.includes(tok));
+  const { albums, artists, playlists } = buildCollections();
+  const limit = 20;
+  return {
+    albums: albums.filter((a) => !tokens.length || matches(`${a.title} ${a.artist}`.toLowerCase())).slice(0, limit).map((a) => formatAlbumForClient(a, base)),
+    artists: artists.filter((a) => !tokens.length || matches(a.name.toLowerCase())).slice(0, limit).map((a) => formatArtistEntryForClient(a, base)),
+    playlists: playlists.filter((p) => !tokens.length || matches(p.title.toLowerCase())).slice(0, limit).map((p) => formatPlaylistForClient(p, base)),
+  };
+}
+
+if (ENABLE_COLLECTIONS) {
+  app.get('/album/:id', (req, res) => {
+    const base = getBaseUrl(req);
+    const a = buildCollections().albums.find((x) => x.id === req.params.id);
+    if (!a) return res.status(404).json({ error: 'Album not found' });
+    res.json({ ...formatAlbumForClient(a, base), tracks: a.tracks.map((t) => formatTrackForClient(t, base)) });
+  });
+  app.get('/artist/:id', (req, res) => {
+    const base = getBaseUrl(req);
+    const c = buildCollections();
+    const a = c.artists.find((x) => x.id === req.params.id);
+    if (!a) return res.status(404).json({ error: 'Artist not found' });
+    res.json({
+      ...formatArtistEntryForClient(a, base),
+      albums: c.albums.filter((al) => normKey(al.artist) === normKey(a.name)).map((al) => formatAlbumForClient(al, base)),
+      tracks: a.tracks.map((t) => formatTrackForClient(t, base)),
+    });
+  });
+  app.get('/playlist/:id', (req, res) => {
+    const base = getBaseUrl(req);
+    const p = buildCollections().playlists.find((x) => x.id === req.params.id);
+    if (!p) return res.status(404).json({ error: 'Playlist not found' });
+    res.json({ ...formatPlaylistForClient(p, base), tracks: p.tracks.map((t) => formatTrackForClient(t, base)) });
+  });
 }
 
 app.get('/search', async (req, res) => {
@@ -2222,9 +2489,9 @@ app.get('/search', async (req, res) => {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
 
-    res.json({
-      tracks: matches.slice(0, 60).map((t) => formatTrackForClient(t, base)),
-    });
+    const payload = { tracks: matches.slice(0, 60).map((t) => formatTrackForClient(t, base)) };
+    if (ENABLE_COLLECTIONS) Object.assign(payload, searchCollections(q, base));
+    res.json(payload);
   } catch (err) {
     console.error('Search error:', err);
     res.status(500).json({ error: err.message });

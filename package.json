@@ -20,6 +20,7 @@
     "input": "^1.0.1",
     "music-metadata": "^7.14.0",
     "qrcode": "^1.5.4",
-    "telegram": "^2.24.11"
+    "telegram": "^2.24.11",
+    "wanakana": "^5.3.1"
   }
 }
