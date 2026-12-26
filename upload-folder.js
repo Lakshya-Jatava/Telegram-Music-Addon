@@ -21,7 +21,9 @@
  *   --playlist NAME  put every track in a playlist called NAME (default: the album folder's name)
  *   --no-playlist    do not add the album folder name as a playlist name
  *   --no-lookup      do not look up English/romaji names of the anime and its songs online (AniList + Jikan)
- *   --skip-cd-images skip whole-disc FLAC images (one big file + .cue); they play as ONE long track
+ *   --skip-cd-images skip ALL whole-disc FLAC images (one big file + .cue); they play as ONE long track
+ *   --keep-cd-images upload whole-disc images even when the same folder already has the separate tracks
+ *                    (by default those redundant images are skipped automatically)
  *   --skip-garbled   skip tracks whose tags are unreadable mojibake (e.g. ､筅ｷ､・)
  *   --cue            also upload .cue files (the addon ignores them)
  *   --premium        allow files up to 4 GB (Telegram Premium); default limit is 2 GB
@@ -31,6 +33,12 @@
  * It uses its OWN Telegram login (saved in .upload-config.json) so it never clashes with the
  * session your Render server uses. Already-uploaded files are skipped, so you can re-run it any time.
  */
+// Newer Node.js versions print a harmless "localStorage is not available" warning from a library
+const originalEmitWarning = process.emitWarning;
+process.emitWarning = (warning, ...rest) => {
+  if (String((warning && warning.message) || warning).includes('localStorage')) return undefined;
+  return originalEmitWarning.call(process, warning, ...rest);
+};
 require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
@@ -53,7 +61,7 @@ const STATE_PATH = path.join(process.cwd(), '.upload-state.json');
 
 // ── argument parsing ────────────────────────────────────────────────────────
 function parseArgs(argv) {
-  const opts = { folder: null, parallel: 2, workers: 4, images: 'auto', cue: false, premium: false, dryRun: false, reset: false, tags: true, playlist: null, skipCdImages: false, skipGarbled: false, quality: 'hires', lookup: true, autoPlaylist: true };
+  const opts = { folder: null, parallel: 2, workers: 4, images: 'auto', cue: false, premium: false, dryRun: false, reset: false, tags: true, playlist: null, skipCdImages: false, skipGarbled: false, quality: 'hires', lookup: true, autoPlaylist: true, keepCdImages: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--parallel') opts.parallel = Math.max(1, parseInt(argv[++i], 10) || 2);
@@ -64,6 +72,7 @@ function parseArgs(argv) {
     else if (a === '--skip-cd-images') opts.skipCdImages = true;
     else if (a === '--quality') opts.quality = String(argv[++i] || 'hires').toLowerCase();
     else if (a === '--no-lookup') opts.lookup = false;
+    else if (a === '--keep-cd-images') opts.keepCdImages = true;
     else if (a === '--no-playlist') opts.autoPlaylist = false;
     else if (a === '--skip-garbled') opts.skipGarbled = true;
     else if (a === '--cue') opts.cue = true;
@@ -268,21 +277,52 @@ function titleLooksRight(query, media) {
   return best >= 0.8;
 }
 
+// AniList answers HTTP 404 when nothing matches: that means "not found", not "broken"
+async function aniListSearch(name) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 12000);
+  try {
+    const query = 'query($s:String){Media(search:$s,type:ANIME,sort:SEARCH_MATCH){idMal title{romaji english native} synonyms}}';
+    const res = await fetch('https://graphql.anilist.co', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ query, variables: { s: name } }),
+      signal: ctrl.signal,
+    });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const json = await res.json();
+    return (json && json.data && json.data.Media) || null;
+  } finally { clearTimeout(timer); }
+}
+
+// "Ansatsu Kyoushitsu S2 Kagai Jugyo Hen" -> also tries it without "S2", then shorter and shorter, down to "Ansatsu Kyoushitsu"
+function nameVariants(name) {
+  const words = String(name).split(/\s+/).filter(Boolean);
+  const noSeason = words.filter((w) => !/^(s\d+|season|\d+(st|nd|rd|th)|part|cour)$/i.test(w));
+  const out = [words.join(' ')];
+  const base = noSeason.length ? noSeason : words;
+  for (let n = base.length; n >= Math.min(2, base.length) && out.length < 7; n--) {
+    const v = base.slice(0, n).join(' ');
+    if (!out.includes(v)) out.push(v);
+  }
+  return out;
+}
+
 // AniList: all known names of a series (romaji, English, Japanese, synonyms)
 async function lookupAnime(name) {
   const key = `anime:${normText(name)}`;
   if (lookupCache[key] !== undefined) return lookupCache[key];
-  const query = 'query($s:String){Media(search:$s,type:ANIME,sort:SEARCH_MATCH){idMal title{romaji english native} synonyms}}';
   try {
-    const json = await fetchJson('https://graphql.anilist.co', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ query, variables: { s: name } }),
-    });
-    const m = json && json.data && json.data.Media;
-    const result = m && titleLooksRight(name, m)
-      ? { malId: m.idMal || null, names: [m.title.romaji, m.title.english, m.title.native, ...(m.synonyms || [])].filter(Boolean) }
-      : null;
+    let result = null;
+    for (const variant of nameVariants(name)) {
+      const m = await aniListSearch(variant);
+      if (m && titleLooksRight(variant, m)) {
+        result = { malId: m.idMal || null, names: [m.title.romaji, m.title.english, m.title.native, ...(m.synonyms || [])].filter(Boolean) };
+        break;
+      }
+      await sleep(350);
+    }
     lookupCache[key] = result;
     saveLookupCache();
     return result;
@@ -307,7 +347,13 @@ async function lookupThemes(malId) {
   if (lookupCache[key] !== undefined) return lookupCache[key];
   try {
     await sleep(700);
-    const json = await fetchJson(`https://api.jikan.moe/v4/anime/${malId}/themes`);
+    let json;
+    try {
+      json = await fetchJson(`https://api.jikan.moe/v4/anime/${malId}/themes`, {}, 25000);
+    } catch (first) {
+      await sleep(1500); // Jikan is sometimes slow or rate-limited: one more try
+      json = await fetchJson(`https://api.jikan.moe/v4/anime/${malId}/themes`, {}, 25000);
+    }
     const d = (json && json.data) || {};
     const groups = [...(d.openings || []), ...(d.endings || [])].map(parseThemeString).filter((g) => g && g.length >= 2);
     lookupCache[key] = groups;
@@ -418,6 +464,7 @@ async function buildPlan(rootFolder, opts) {
 
     // Probe every audio file once: embedded cover, bit depth, sample rate
     const info = new Map();
+    const planStart = plan.length;
     for (const f of audio) {
       const probe = await probeAudio(f);
       const ext = path.extname(f);
@@ -430,6 +477,16 @@ async function buildPlan(rootFolder, opts) {
         kind: 'audio', file: f, name: `${newBase}${ext}`, probe, cdImage, ctx: contextForFile(f, rootFolder),
         note: newBase !== origBase ? `renamed from ${path.basename(f)}` : undefined,
       });
+    }
+    // A whole-disc image next to the separate tracks of the same disc would just duplicate the music
+    {
+      const items = plan.slice(planStart).filter((x) => x.kind === 'audio');
+      const splits = items.filter((x) => !x.cdImage);
+      const splitSecs = splits.reduce((sum, x) => sum + ((x.probe && x.probe.duration) || 0), 0);
+      for (const img of items.filter((x) => x.cdImage)) {
+        const d = (img.probe && img.probe.duration) || 0;
+        if (splits.length >= 2 && (!d || !splitSecs || (splitSecs / d > 0.9 && splitSecs / d < 1.1))) img.redundant = true;
+      }
     }
     if (opts.cue) for (const f of cues) plan.push({ kind: 'cue', file: f, name: path.basename(f) });
     if (opts.images === 'none' || images.length === 0) continue;
@@ -608,14 +665,15 @@ async function withRetries(fn, label) {
   console.log(`\nScanning ${root} ...`);
   let plan = await buildPlan(root, opts);
   const unsupported = plan.unsupported || {};
-  const cdImageCount = plan.filter((p) => p.kind === 'audio' && p.cdImage).length;
+  const cdImageCount = plan.filter((p) => p.kind === 'audio' && p.cdImage && !p.redundant).length;
+  const redundantCdCount = plan.filter((p) => p.kind === 'audio' && p.redundant).length;
   const garbledCount = plan.filter((p) => p.kind === 'audio' && p.probe && p.probe.garbled).length;
 
-  if (opts.skipCdImages || opts.skipGarbled) {
+  if (opts.skipCdImages || opts.skipGarbled || (redundantCdCount && !opts.keepCdImages)) {
     const dropBases = new Set();
     plan = Object.assign(plan.filter((p) => {
       if (p.kind !== 'audio') return true;
-      const drop = (opts.skipCdImages && p.cdImage) || (opts.skipGarbled && p.probe && p.probe.garbled);
+      const drop = (opts.skipCdImages && p.cdImage) || (!opts.keepCdImages && p.redundant) || (opts.skipGarbled && p.probe && p.probe.garbled);
       if (drop) dropBases.add(baseOf(p.name).toLowerCase());
       return !drop;
     }), { unsupported });
@@ -627,7 +685,8 @@ async function withRetries(fn, label) {
   const imageCount = plan.filter((p) => p.kind === 'image').length;
   const cueCount = plan.filter((p) => p.kind === 'cue').length;
   console.log(`Found ${audioCount} audio file(s), ${imageCount} cover picture(s)${opts.cue ? `, ${cueCount} cue file(s)` : ''}.`);
-  if (cdImageCount) console.log(`ℹ ${cdImageCount} whole-disc image file(s) (one big FLAC + .cue). They play as ONE long track.${opts.skipCdImages ? ' (skipped)' : ' Use --skip-cd-images to leave them out.'}`);
+  if (redundantCdCount) console.log(`ℹ ${redundantCdCount} whole-disc image(s) ${opts.keepCdImages ? 'kept' : 'skipped automatically'}: their folder already has the separate tracks.${opts.keepCdImages ? '' : ' (use --keep-cd-images to upload them anyway)'}`);
+  if (cdImageCount) console.log(`ℹ ${cdImageCount} whole-disc image file(s) with no separate tracks next to them (one big FLAC + .cue). They play as ONE long track.${opts.skipCdImages ? ' (skipped)' : ' Use --skip-cd-images to leave them out.'}`);
   if (garbledCount) console.log(`⚠ ${garbledCount} file(s) have garbled (mojibake) tags like ､筅ｷ､・ — they will look broken in BitChord.${opts.skipGarbled ? ' (skipped)' : ' Re-tag them first, or use --skip-garbled.'}`);
   const unsupportedList = Object.entries(unsupported);
   if (unsupportedList.length) console.log(`ℹ Not uploaded (format BitChord/the addon can't play): ${unsupportedList.map(([e, n]) => `${n}× .${e}`).join(', ')}`);

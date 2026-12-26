@@ -2242,7 +2242,7 @@ function artistIdOf(t) {
 }
 
 function displayAlbum(t) {
-  const album = t.album || '';
+  const album = t.album || (t.playlists && t.playlists[0]) || '';
   if (!EDITION_TAGS) return album;
   const extra = getEditionTags(t).filter((x) => !album.includes(x));
   return [album, ...extra].filter(Boolean).join(' ');
@@ -2279,8 +2279,8 @@ function formatTrackForClient(t, base) {
     sampleRate: t.sampleRate || (isHiRes ? 96000 : 44100),
     audioModes: isAtmos ? ['DOLBY_ATMOS'] : ['STEREO'],
     atmos: isAtmos ? true : undefined,
-    artworkURL: (t.hasArtwork || getSidecarForTrack(t)) ? `${base}/artwork/${t.id}` : undefined,
-    albumArtworkURL: (t.hasArtwork || getSidecarForTrack(t)) ? `${base}/artwork/${t.id}` : undefined,
+    artworkURL: `${base}/artwork/${t.id}`,
+    albumArtworkURL: `${base}/artwork/${t.id}`,
     stream: `${base}/stream/${t.id}`,
     streamURL: `${base}/audio/${t.id}`,
     streamUrl: `${base}/audio/${t.id}`,
@@ -2665,38 +2665,119 @@ async function getSidecarImageBuffer(entry) {
   return null;
 }
 
-const embeddedArtCache = new SimpleLRU(300);
-const EMBEDDED_ART_SCAN_BYTES = 3 * 1024 * 1024; // covers sit in the file header (FLAC/MP3 tags)
+// ── Embedded cover art ──────────────────────────────────────────────────────
+// Files uploaded as plain documents have no Telegram thumbnail, so the cover is read from the
+// audio file's own tags: only the picture block is downloaded (not the whole header), the result
+// is shared by every track of the same album, and kept in RAM and on disk.
+const embeddedArtCache = new SimpleLRU(60);
+const noEmbeddedArt = new Set();
+const ART_DISK_DIR = process.env.ARTWORK_CACHE_DIR || path.join(require('os').tmpdir(), 'tgmusic-artwork');
+try { fs.mkdirSync(ART_DISK_DIR, { recursive: true }); } catch (_) {}
 
-async function getEmbeddedArtwork(trackId, media, sizeBytes) {
-  const key = String(trackId);
-  if (embeddedArtCache.has(key)) return embeddedArtCache.get(key); // may be null (cached miss)
+function artDiskPaths(key) {
+  const safe = String(key).replace(/[^\w-]/g, '_');
+  return { img: path.join(ART_DISK_DIR, `${safe}.img`), meta: path.join(ART_DISK_DIR, `${safe}.mime`) };
+}
+function loadArtFromDisk(key) {
+  try {
+    const { img, meta } = artDiskPaths(key);
+    if (!fs.existsSync(img)) return null;
+    const data = fs.readFileSync(img);
+    if (!data.length) return null;
+    return { data, format: fs.existsSync(meta) ? fs.readFileSync(meta, 'utf8').trim() || 'image/jpeg' : 'image/jpeg' };
+  } catch (_) { return null; }
+}
+function saveArtToDisk(key, art) {
+  try {
+    const { img, meta } = artDiskPaths(key);
+    fs.writeFileSync(img, art.data);
+    fs.writeFileSync(meta, art.format || 'image/jpeg');
+  } catch (_) {}
+}
+
+// At most 3 cover downloads at the same time, so a page full of covers can't starve music streaming
+let artSlotsFree = 3;
+const artSlotWaiters = [];
+function acquireArtSlot() {
+  return new Promise((resolve) => {
+    const grant = () => { artSlotsFree--; resolve(() => { artSlotsFree++; const next = artSlotWaiters.shift(); if (next) next(); }); };
+    if (artSlotsFree > 0) grant(); else artSlotWaiters.push(grant);
+  });
+}
+
+// FLAC = "fLaC" + metadata blocks [1 byte flags/type, 3 bytes length, body]. Type 6 = PICTURE.
+async function extractFlacCover(media) {
+  const head = await getMediaChunk(media, 0, 256 * 1024);
+  if (!head || head.length < 8 || head.toString('ascii', 0, 4) !== 'fLaC') return undefined; // not FLAC
+  const readAt = async (off, len) => (off + len <= head.length ? head.slice(off, off + len) : getMediaChunk(media, off, len));
+  const pictures = [];
+  let offset = 4;
+  for (let i = 0; i < 64; i++) {
+    const hdr = await readAt(offset, 4);
+    if (!hdr || hdr.length < 4) break;
+    const isLast = Boolean(hdr[0] & 0x80);
+    const type = hdr[0] & 0x7f;
+    const len = (hdr[1] << 16) | (hdr[2] << 8) | hdr[3];
+    if (type === 6 && len > 32 && len <= 12 * 1024 * 1024) {
+      const body = await readAt(offset + 4, len);
+      if (body && body.length === len) {
+        try {
+          let o = 0;
+          const picType = body.readUInt32BE(o); o += 4;
+          const mimeLen = body.readUInt32BE(o); o += 4;
+          const mime = body.toString('ascii', o, o + mimeLen); o += mimeLen;
+          const descLen = body.readUInt32BE(o); o += 4 + descLen;
+          o += 16;
+          const dataLen = body.readUInt32BE(o); o += 4;
+          const data = body.slice(o, o + dataLen);
+          if (data.length > 0) pictures.push({ picType, mime: mime || 'image/jpeg', data });
+        } catch (_) { /* skip a damaged picture block */ }
+      }
+    }
+    offset += 4 + len;
+    if (isLast) break;
+  }
+  const best = pictures.find((x) => x.picType === 3) || pictures[0];
+  return best ? { data: Buffer.from(best.data), format: /^image\//i.test(best.mime) ? best.mime : 'image/jpeg' } : null;
+}
+
+async function getEmbeddedArtwork(trackId, media, sizeBytes, track) {
+  const idKey = String(trackId);
+  const key = track && track.album
+    ? stableId('albart', `${normKey(track.album)}|${normKey(primaryArtistOf(track))}|${normKey((track.playlists || [])[0] || '')}`)
+    : `trk-${idKey}`;
+  if (embeddedArtCache.has(key)) return embeddedArtCache.get(key);
+  const fromDisk = loadArtFromDisk(key);
+  if (fromDisk) { embeddedArtCache.set(key, fromDisk); return fromDisk; }
+  if (noEmbeddedArt.has(idKey)) return null;
+
   let result = null;
   try {
-    const scan = Math.min(EMBEDDED_ART_SCAN_BYTES, sizeBytes || EMBEDDED_ART_SCAN_BYTES);
-    let buf = fastStartCache.get(key);
-    if (!buf || buf.length < Math.min(scan, 1024 * 1024)) {
-      buf = await getMediaChunk(media, 0, scan);
-    }
-    if (buf && buf.length > 0) {
-      const parsed = await mm.parseBuffer(buf, undefined, { duration: false, skipPostHeaders: true });
-      const pics = (parsed.common && parsed.common.picture) || [];
-      if (pics.length) {
-        const front = pics.find((p) => /front/i.test(p.type || '')) || pics[0];
-        if (front && front.data && front.data.length > 0) {
-          result = { data: Buffer.from(front.data), format: front.format || 'image/jpeg' };
-        }
+    const flac = await extractFlacCover(media);
+    if (flac !== undefined) {
+      result = flac; // FLAC handled exactly (null = no cover inside)
+    } else {
+      // MP3 / M4A / others: read the tag area and let the tag parser find the picture
+      const scan = Math.min(3 * 1024 * 1024, sizeBytes || 3 * 1024 * 1024);
+      const buf = await getMediaChunk(media, 0, scan);
+      if (buf && buf.length > 0) {
+        const parsed = await mm.parseBuffer(buf, undefined, { duration: false, skipPostHeaders: true });
+        const pics = (parsed.common && parsed.common.picture) || [];
+        const front = pics.find((x) => /front/i.test(x.type || '')) || pics[0];
+        if (front && front.data && front.data.length > 0) result = { data: Buffer.from(front.data), format: front.format || 'image/jpeg' };
       }
     }
   } catch (_) {
     result = null;
   }
-  embeddedArtCache.set(key, result);
+  if (result) { embeddedArtCache.set(key, result); saveArtToDisk(key, result); } else { noEmbeddedArt.add(idKey); }
   return result;
 }
 
 app.get('/artwork/:id', async (req, res) => {
+  let releaseSlot = null;
   try {
+    releaseSlot = await acquireArtSlot();
     const track = findTrack(req.params.id);
     if (!track) return res.status(404).send('Track not found');
 
@@ -2712,7 +2793,7 @@ app.get('/artwork/:id', async (req, res) => {
     };
 
     // 1) Full-size cover embedded in the file's own tags
-    const embedded = await getEmbeddedArtwork(req.params.id, media, Number(doc.size) || 0);
+    const embedded = await getEmbeddedArtwork(req.params.id, media, Number(doc.size) || 0, track);
     if (embedded) return sendImage(embedded.data, embedded.format);
 
     // 1b) Picture file with the same name as the audio file (e.g. song.flac + song.jpg)
@@ -2761,6 +2842,8 @@ app.get('/artwork/:id', async (req, res) => {
   } catch (err) {
     console.error('Artwork fetch error:', err.message);
     res.status(404).send('Artwork not available');
+  } finally {
+    if (releaseSlot) releaseSlot();
   }
 });
 
